@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>{{ title }}</title>
+</head>
+<body>
+    <h1>{{ title }}</h1>
+    <p>Вы вошли как: {{ username }}</p>
+    <h2>{{ course.name }}</h2>
+    <p>
+        День: {{ course.default_day_name }}, Время: {{ course.default_time }}<br>
+        Аудитория: {{ course.default_room or '-' }}, Zoom: {{ course.default_zoom_link or '-' }}
+    </p>
+    <h3>Студенты ({{ students|length }})</h3>
+    {% if students %}
+        <ul>
+        {% for s in students %}
+            <li>{{ s.username or s.student_id }}</li>
+        {% endfor %}
+        </ul>
+    {% else %}
+        <p>Студентов нет.</p>
+    {% endif %}
+    <h3>Обновления ({{ updates|length }})</h3>
+    {% if updates %}
+        <ul>
+        {% for u in updates %}
+            <li>
+                {{ u.update_id }}: {{ u.update_datetime.strftime('%d.%m %H:%M') }} -
+                {% if u.is_cancelled %}
+                    Отмена
+                {% else %}
+                    {% if u.new_time %}время → {{ u.new_time }} {% endif %}
+                    {% if u.new_room %}ауд. → {{ u.new_room }} {% endif %}
+                    {% if u.new_zoom_link %}ссылка → {{ u.new_zoom_link }} {% endif %}
+                {% endif %}
+                {% if u.details %} ({{ u.details }}){% endif %}
+            </li>
+        {% endfor %}
+        </ul>
+    {% else %}
+        <p>Обновлений нет.</p>
+    {% endif %}
+    <form method="post" action="/admin/courses/{{ course.course_id }}/delete">
+        <button type="submit">Удалить курс</button>
+    </form>
+    <p><a href="/admin/courses">← Назад к списку курсов</a></p>
+</body>
+</html>
