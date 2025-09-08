@@ -459,43 +459,6 @@ class Database:
         )
         return cursor.lastrowid
 
-    async def get_updates_for_course(
-        self,
-        course_id: int,
-        start_date: dt.datetime,
-        end_date: dt.datetime,
-    ) -> List[dict]:
-        """Retrieve schedule updates for a course within [start_date, end_date]."""
-        await self.connect()
-        assert self._connection is not None
-        start_iso = start_date.isoformat()
-        end_iso = end_date.isoformat()
-        cursor = await self._connection.execute(
-            """
-            SELECT update_id, update_datetime, is_cancelled, new_time, new_room, new_zoom_link, details, effective_until
-            FROM schedule_updates
-            WHERE course_id = ?
-              AND update_datetime BETWEEN ? AND ?
-            ORDER BY update_datetime
-            """,
-            (course_id, start_iso, end_iso),
-        )
-        rows = await cursor.fetchall()
-        updates = []
-        for row in rows:
-            update = {
-                "update_id": row[0],
-                "update_datetime": dt.datetime.fromisoformat(row[1]),
-                "is_cancelled": bool(row[2]),
-                "new_time": row[3],
-                "new_room": row[4],
-                "new_zoom_link": row[5],
-                "details": row[6],
-                "effective_until": dt.datetime.fromisoformat(row[7]) if row[7] else None,
-            }
-            updates.append(update)
-        return updates
-
     async def delete_update(self, update_id: int) -> bool:
         """Delete a schedule update by its ID.
 
@@ -578,6 +541,43 @@ class Database:
                     "effective_until": dt.datetime.fromisoformat(row[9]) if row[9] else None,
                 }
             )
+        return updates
+
+    async def get_updates_for_course(
+        self,
+        course_id: int,
+        start_date: dt.datetime,
+        end_date: dt.datetime,
+    ) -> List[dict]:
+        """Retrieve schedule updates for a course within [start_date, end_date]."""
+        await self.connect()
+        assert self._connection is not None
+        start_iso = start_date.isoformat()
+        end_iso = end_date.isoformat()
+        cursor = await self._connection.execute(
+            """
+            SELECT update_id, update_datetime, is_cancelled, new_time, new_room, new_zoom_link, details, effective_until
+            FROM schedule_updates
+            WHERE course_id = ?
+              AND update_datetime BETWEEN ? AND ?
+            ORDER BY update_datetime
+            """,
+            (course_id, start_iso, end_iso),
+        )
+        rows = await cursor.fetchall()
+        updates = []
+        for row in rows:
+            update = {
+                "update_id": row[0],
+                "update_datetime": dt.datetime.fromisoformat(row[1]),
+                "is_cancelled": bool(row[2]),
+                "new_time": row[3],
+                "new_room": row[4],
+                "new_zoom_link": row[5],
+                "details": row[6],
+                "effective_until": dt.datetime.fromisoformat(row[7]) if row[7] else None,
+            }
+            updates.append(update)
         return updates
 
     # ------------------------------------------------------------------

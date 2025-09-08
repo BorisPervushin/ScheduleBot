@@ -27,9 +27,7 @@ from fastapi.requests import Request
 
 from pathlib import Path
 from dotenv import load_dotenv, find_dotenv
-# Import Database from local module.  We avoid relative import because this file
-# can be executed as a top‑level module (e.g., `uvicorn admin_web:app`).
-from database import Database
+from .database import Database
 
 
 # Load environment variables from .env file.  We search for a .env relative to
@@ -93,7 +91,6 @@ async def get_current_username(credentials: HTTPBasicCredentials = Depends(secur
     correct_username = secrets.compare_digest(credentials.username, ADMIN_WEB_USERNAME or "")
     correct_password = _verify_password(credentials.password)
     if not (correct_username and correct_password):
-        # Use WWW-Authenticate header to prompt browser for credentials
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",

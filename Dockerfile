@@ -4,7 +4,8 @@ FROM python:3.11-slim
 WORKDIR /app
 
 # Install dependencies
-COPY requirements.txt ./
+COPY schedule_bot/requirements.txt ./
+COPY data/schedule_bot.db /app/data/schedule_bot.db
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
@@ -15,4 +16,4 @@ EXPOSE 8000
 
 # The default command runs the Telegram bot.  To run the admin web panel,
 # use the command `uvicorn admin_web:app --host 0.0.0.0 --port 8000`.
-CMD ["python", "bot.py"]
+CMD ["python", "schedule_bot/bot.py"]

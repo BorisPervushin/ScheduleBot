@@ -116,9 +116,16 @@ class AddEventStates(StatesGroup):
     waiting_for_new_zoom = State()
     waiting_for_details = State()
 
+# Reply keyboard with a cancel button to allow aborting course creation
+CANCEL_KBD = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="Отмена")]],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
+
 
 async def main() -> None:
-    # Configure logging: write INFO and above to a daily rotating file and also to stdout.
+    # Configure logging: write INFO and above to a rotating file and also to stdout.
     log_formatter = logging.Formatter(
         fmt="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
@@ -151,24 +158,6 @@ async def main() -> None:
     await db.initialize()
 
     # ------------------------------------------------------------------
-    # Helper keyboards and helpers
-    # ------------------------------------------------------------------
-    # A reply keyboard with a single "Отмена" button to allow the user to cancel long-running operations like adding a course.
-    CANCEL_KBD = ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="Отмена")]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-
-    def is_cancel_message(msg: types.Message) -> bool:
-        """
-        Return True if the user message is an instruction to cancel the current operation.
-        Checks Russian "Отмена" and English "cancel" ignoring case.
-        """
-        text = (msg.text or "").strip().lower()
-        return text in {"отмена", "cancel"}
-
-    # ------------------------------------------------------------------
     # Student commands
     # ------------------------------------------------------------------
     @router.message(CommandStart())
@@ -181,16 +170,18 @@ async def main() -> None:
             "/subscribe <имя_курса> — подписаться на курс\n"
             "/unsubscribe <имя_курса> — отписаться от курса\n"
             "/mysubscriptions — список ваших подписок\n"
-            "/schedule — расписание на следующую неделю\n"
+            "/schedule — расписание на следующую неделю по вашим курсам\n"
+            "/allschedule — расписание всех курсов на неделю (2 курса на страницу)"
         )
         if is_admin_username(message):
             text += (
-                "\nАдмин‑команды:\n"
+                "\n\nАдмин‑команды:\n"
                 "/addcourse — добавить новый курс\n"
-                "/addevent — добавить обновление расписания\n"
                 "/courses — список всех курсов\n"
-                "/updates <start> <end> — показать апдейты за период (админы)\n"
-                "/delupdate <id> — удалить апдейт"
+                "/delcourse <id> - удалить курс по ID"
+                "/addevent — добавить обновление расписания\n"
+                "/updates <start> <end> — вывести обновления в диапазоне дат (используйте '-' для без ограничения)\n"
+                "/delupdate <id> — удалить обновление по ID"
             )
         await message.answer(text)
 
@@ -296,351 +287,244 @@ async def main() -> None:
             lines.append(f"{dt_local} — {event['course_name']} — {room} — {zoom}{details}")
         await message.reply("\n".join(lines))
 
+    # ------------------------------------------------------------------
+    # Public command: view schedule for all courses
+    # ------------------------------------------------------------------
     @router.message(Command("allschedule"))
     async def handle_all_schedule(message: types.Message) -> None:
-        """Display schedule for all active courses for the next week with pagination."""
+        """
+        Provide a paginated schedule for all active courses to any user.  Each page
+        shows two courses and their scheduled lectures for the upcoming week.
+        """
         logger.info("/allschedule invoked by user %s", message.from_user.id)
         now = datetime.now()
         start = now
         end = now + timedelta(days=7)
-        # Fetch all active courses
         courses = await db.list_courses()
         if not courses:
             await message.reply("Курсы отсутствуют.")
             return
-
-        # Helper function to build schedule for a single course
-        async def build_course_events(course: dict) -> List[str]:
-            """
-            Build a list of lines representing the schedule for a single course
-            between start and end inclusive.  Returns a list of human‑readable
-            strings for each event.
-            """
-            events: List[str] = []
-            course_id = course["course_id"]
-            name = course["name"]
-            default_day = course["default_day"]
-            default_time = course["default_time"]
-            room = course.get("default_room") or "-"
-            zoom = course.get("default_zoom_link") or "-"
-            # Compute default events between start and end
-            # Build date range list
-            start_date = start.replace(hour=0, minute=0, second=0, microsecond=0)
-            end_date = end.replace(hour=23, minute=59, second=59, microsecond=999999)
-            num_days = (end_date - start_date).days + 1
-            date_list = [start_date + timedelta(days=i) for i in range(num_days)]
-            base_events = []
+        # Compute schedule for each course in the interval
+        start_date = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_date = end.replace(hour=23, minute=59, second=59, microsecond=999999)
+        num_days = (end_date - start_date).days + 1
+        date_list = [start_date + timedelta(days=i) for i in range(num_days)]
+        course_schedules = []
+        weekday_map = [
+            "Понедельник",
+            "Вторник",
+            "Среда",
+            "Четверг",
+            "Пятница",
+            "Суббота",
+            "Воскресенье",
+        ]
+        for c in courses:
+            events: List[dict] = []
             try:
-                hh, mm = map(int, default_time.split(":"))
+                hh, mm = map(int, c["default_time"].split(":"))
             except Exception:
                 hh, mm = 0, 0
             for date in date_list:
-                if date.weekday() == default_day:
-                    scheduled_dt = date.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                    if start_date <= scheduled_dt <= end_date:
-                        base_events.append(
-                            {
-                                "course_name": name,
-                                "scheduled_datetime": scheduled_dt,
-                                "room": room,
-                                "zoom_link": zoom,
-                                "details": None,
-                                "is_cancelled": False,
-                            }
-                        )
-            # Apply updates
-            updates = await db.get_updates_for_course(course_id, start, end)
-            # For each update, find the matching event or create a new event
-            for upd in updates:
-                upd_dt = upd["update_datetime"]
-                # find base event for same date (ignore time) if exists
-                matched = None
-                for event in base_events:
-                    if event["scheduled_datetime"].date() == upd_dt.date():
-                        matched = event
-                        break
-                if upd["is_cancelled"]:
-                    # Remove the event if cancellation exists
-                    if matched:
-                        base_events.remove(matched)
-                    # Add a cancellation record for clarity
-                    base_events.append(
+                if date.weekday() == c["default_day"]:
+                    events.append(
                         {
-                            "course_name": name,
-                            "scheduled_datetime": upd_dt,
-                            "room": upd.get("new_room") or room,
-                            "zoom_link": upd.get("new_zoom_link") or zoom,
-                            "details": upd.get("details") or "Занятие отменено",
-                            "is_cancelled": True,
-                        }
-                    )
-                else:
-                    # Update existing or create new event
-                    if matched:
-                        base_events.remove(matched)
-                    new_time = upd.get("new_time") or upd_dt.strftime("%H:%M")
-                    # Compute new scheduled datetime
-                    try:
-                        hh2, mm2 = map(int, (upd.get("new_time") or course["default_time"]).split(":"))
-                    except Exception:
-                        hh2, mm2 = hh, mm
-                    dt_event = upd_dt.replace(hour=hh2, minute=mm2, second=0, microsecond=0)
-                    base_events.append(
-                        {
-                            "course_name": name,
-                            "scheduled_datetime": dt_event,
-                            "room": upd.get("new_room") or room,
-                            "zoom_link": upd.get("new_zoom_link") or zoom,
-                            "details": upd.get("details"),
+                            "scheduled_datetime": date.replace(hour=hh, minute=mm, second=0, microsecond=0),
+                            "room": c.get("default_room"),
+                            "zoom_link": c.get("default_zoom_link"),
                             "is_cancelled": False,
+                            "details": None,
                         }
                     )
-            # Sort events
-            base_events.sort(key=lambda e: e["scheduled_datetime"])
-            # Convert to lines
+            updates = await db.get_updates_for_course(c["course_id"], start_date, end_date)
+            updates_by_date: dict[str, List[dict]] = {}
+            for upd in updates:
+                date_key = upd["update_datetime"].date().isoformat()
+                updates_by_date.setdefault(date_key, []).append(upd)
+            for event in events:
+                date_key = event["scheduled_datetime"].date().isoformat()
+                if date_key in updates_by_date:
+                    upd = updates_by_date[date_key][-1]
+                    if upd["is_cancelled"]:
+                        event["is_cancelled"] = True
+                    if upd["new_time"]:
+                        try:
+                            hh2, mm2 = map(int, upd["new_time"].split(":"))
+                            event["scheduled_datetime"] = event["scheduled_datetime"].replace(hour=hh2, minute=mm2)
+                        except Exception:
+                            pass
+                    if upd["new_room"]:
+                        event["room"] = upd["new_room"]
+                    if upd["new_zoom_link"]:
+                        event["zoom_link"] = upd["new_zoom_link"]
+                    event["details"] = upd["details"]
+            # filter cancelled
+            events = [e for e in events if not e.get("is_cancelled")]
+            events.sort(key=lambda e: e["scheduled_datetime"])
+            course_schedules.append({"course": c, "events": events})
+        # Build pages (2 courses per page)
+        page_size = 2
+        pages: List[str] = []
+        for i in range(0, len(course_schedules), page_size):
+            chunk = course_schedules[i : i + page_size]
             lines: List[str] = []
-            for e in base_events:
-                dt_local = e["scheduled_datetime"].strftime("%d.%m %H:%M")
-                details = f" ({e['details']})" if e["details"] else ""
-                lines.append(f"{dt_local} — {e['course_name']} — {e['room']} — {e['zoom_link']}{details}")
-            return lines
-
-        # Build schedule lines for each course
-        course_lines: List[str] = []
-        for c in courses:
-            events_lines = await build_course_events(c)
-            if events_lines:
-                course_lines.append(f"\u2022 {c['name']}\n" + "\n".join(events_lines))
-            else:
-                course_lines.append(f"\u2022 {c['name']}\nНет занятий на этой неделе")
-
-        # Split into pages of 2 courses each
-        per_page = 2
-        pages = ["\n\n".join(course_lines[i:i+per_page]) for i in range(0, len(course_lines), per_page)]
-        # Build initial inline keyboard
-        def build_keyboard(page_index: int) -> InlineKeyboardMarkup:
+            for cs in chunk:
+                c = cs["course"]
+                events = cs["events"]
+                lines.append(f"{c['name']} (\u2113 {weekday_map[c['default_day']]} {c['default_time']})")
+                if events:
+                    for e in events:
+                        dt_local = e["scheduled_datetime"].strftime("%d.%m %H:%M")
+                        room = e["room"] or "-"
+                        zoom = e["zoom_link"] or "-"
+                        details = f" ({e['details']})" if e.get("details") else ""
+                        lines.append(f"  {dt_local}: ауд. {room}, zoom: {zoom}{details}")
+                else:
+                    lines.append("  Нет занятий на этой неделе")
+                lines.append("")
+            pages.append("\n".join(lines).rstrip())
+        def make_keyboard(page_index: int) -> InlineKeyboardMarkup:
+            total_pages = len(pages)
             buttons = []
             if page_index > 0:
-                buttons.append(InlineKeyboardButton(text="‹ Предыдущая", callback_data=f"allschedule_{page_index - 1}"))
-            if page_index < len(pages) - 1:
-                buttons.append(InlineKeyboardButton(text="Следующая ›", callback_data=f"allschedule_{page_index + 1}"))
+                buttons.append(
+                    InlineKeyboardButton(
+                        text="« Предыдущая",
+                        callback_data=f"allschedule_page_{page_index - 1}",
+                    )
+                )
+            if page_index < total_pages - 1:
+                buttons.append(
+                    InlineKeyboardButton(
+                        text="Следующая »",
+                        callback_data=f"allschedule_page_{page_index + 1}",
+                    )
+                )
             return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else InlineKeyboardMarkup(inline_keyboard=[])
-        # Send first page
         page_index = 0
-        markup = build_keyboard(page_index)
-        await message.reply(pages[page_index], reply_markup=markup)
+        keyboard = make_keyboard(page_index)
+        await message.reply(pages[page_index], reply_markup=keyboard)
 
-    @router.callback_query(lambda c: c.data and c.data.startswith("allschedule_"))
-    async def handle_all_schedule_pagination(callback: types.CallbackQuery) -> None:
-        """Handle inline keyboard pagination for all schedule command."""
-        logger.info("allschedule pagination invoked by %s with data %s", callback.from_user.id, callback.data)
+    @router.callback_query(lambda cq: cq.data.startswith("allschedule_page_"))
+    async def process_allschedule_page(callback_query: types.CallbackQuery) -> None:
         try:
-            _, page_str = callback.data.split("_", 1)
-            page_index = int(page_str)
-        except Exception:
-            await callback.answer("Ошибка страницы.")
+            page_index = int(callback_query.data.rsplit("_", 1)[-1])
+        except ValueError:
+            await callback_query.answer()
             return
-        # Recompute pages each time
         now = datetime.now()
         start = now
         end = now + timedelta(days=7)
         courses = await db.list_courses()
         if not courses:
-            await callback.message.edit_text("Курсы отсутствуют.")
-            await callback.answer()
+            await callback_query.answer("Курсы отсутствуют", show_alert=True)
             return
-        # Build schedule lines again
-        async def build_course_events(course: dict) -> List[str]:  # copy of function above
-            events: List[str] = []
-            course_id = course["course_id"]
-            name = course["name"]
-            default_day = course["default_day"]
-            default_time = course["default_time"]
-            room = course.get("default_room") or "-"
-            zoom = course.get("default_zoom_link") or "-"
-            start_date = start.replace(hour=0, minute=0, second=0, microsecond=0)
-            end_date = end.replace(hour=23, minute=59, second=59, microsecond=999999)
-            num_days = (end_date - start_date).days + 1
-            date_list = [start_date + timedelta(days=i) for i in range(num_days)]
-            base_events = []
+        start_date = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_date = end.replace(hour=23, minute=59, second=59, microsecond=999999)
+        num_days = (end_date - start_date).days + 1
+        date_list = [start_date + timedelta(days=i) for i in range(num_days)]
+        course_schedules = []
+        weekday_map = [
+            "Понедельник",
+            "Вторник",
+            "Среда",
+            "Четверг",
+            "Пятница",
+            "Суббота",
+            "Воскресенье",
+        ]
+        for c in courses:
+            events: List[dict] = []
             try:
-                hh, mm = map(int, default_time.split(":"))
+                hh, mm = map(int, c["default_time"].split(":"))
             except Exception:
                 hh, mm = 0, 0
             for date in date_list:
-                if date.weekday() == default_day:
-                    scheduled_dt = date.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                    if start_date <= scheduled_dt <= end_date:
-                        base_events.append(
-                            {
-                                "course_name": name,
-                                "scheduled_datetime": scheduled_dt,
-                                "room": room,
-                                "zoom_link": zoom,
-                                "details": None,
-                                "is_cancelled": False,
-                            }
-                        )
-            updates = await db.get_updates_for_course(course_id, start, end)
-            for upd in updates:
-                upd_dt = upd["update_datetime"]
-                matched = None
-                for event in base_events:
-                    if event["scheduled_datetime"].date() == upd_dt.date():
-                        matched = event
-                        break
-                if upd["is_cancelled"]:
-                    if matched:
-                        base_events.remove(matched)
-                    base_events.append(
+                if date.weekday() == c["default_day"]:
+                    events.append(
                         {
-                            "course_name": name,
-                            "scheduled_datetime": upd_dt,
-                            "room": upd.get("new_room") or room,
-                            "zoom_link": upd.get("new_zoom_link") or zoom,
-                            "details": upd.get("details") or "Занятие отменено",
-                            "is_cancelled": True,
-                        }
-                    )
-                else:
-                    if matched:
-                        base_events.remove(matched)
-                    try:
-                        hh2, mm2 = map(int, (upd.get("new_time") or course["default_time"]).split(":"))
-                    except Exception:
-                        hh2, mm2 = hh, mm
-                    dt_event = upd_dt.replace(hour=hh2, minute=mm2, second=0, microsecond=0)
-                    base_events.append(
-                        {
-                            "course_name": name,
-                            "scheduled_datetime": dt_event,
-                            "room": upd.get("new_room") or room,
-                            "zoom_link": upd.get("new_zoom_link") or zoom,
-                            "details": upd.get("details"),
+                            "scheduled_datetime": date.replace(hour=hh, minute=mm, second=0, microsecond=0),
+                            "room": c.get("default_room"),
+                            "zoom_link": c.get("default_zoom_link"),
                             "is_cancelled": False,
+                            "details": None,
                         }
                     )
-            base_events.sort(key=lambda e: e["scheduled_datetime"])
+            updates = await db.get_updates_for_course(c["course_id"], start_date, end_date)
+            updates_by_date: dict[str, List[dict]] = {}
+            for upd in updates:
+                date_key = upd["update_datetime"].date().isoformat()
+                updates_by_date.setdefault(date_key, []).append(upd)
+            for event in events:
+                date_key = event["scheduled_datetime"].date().isoformat()
+                if date_key in updates_by_date:
+                    upd = updates_by_date[date_key][-1]
+                    if upd["is_cancelled"]:
+                        event["is_cancelled"] = True
+                    if upd["new_time"]:
+                        try:
+                            hh2, mm2 = map(int, upd["new_time"].split(":"))
+                            event["scheduled_datetime"] = event["scheduled_datetime"].replace(hour=hh2, minute=mm2)
+                        except Exception:
+                            pass
+                    if upd["new_room"]:
+                        event["room"] = upd["new_room"]
+                    if upd["new_zoom_link"]:
+                        event["zoom_link"] = upd["new_zoom_link"]
+                    event["details"] = upd["details"]
+            events = [e for e in events if not e.get("is_cancelled")]
+            events.sort(key=lambda e: e["scheduled_datetime"])
+            course_schedules.append({"course": c, "events": events})
+        page_size = 2
+        pages: List[str] = []
+        for i in range(0, len(course_schedules), page_size):
+            chunk = course_schedules[i : i + page_size]
             lines: List[str] = []
-            for e in base_events:
-                dt_local = e["scheduled_datetime"].strftime("%d.%m %H:%M")
-                details = f" ({e['details']})" if e["details"] else ""
-                lines.append(f"{dt_local} — {e['course_name']} — {e['room']} — {e['zoom_link']}{details}")
-            return lines
-        course_lines: List[str] = []
-        for c in courses:
-            events_lines = await build_course_events(c)
-            if events_lines:
-                course_lines.append(f"\u2022 {c['name']}\n" + "\n".join(events_lines))
-            else:
-                course_lines.append(f"\u2022 {c['name']}\nНет занятий на этой неделе")
-        per_page = 2
-        pages = ["\n\n".join(course_lines[i:i+per_page]) for i in range(0, len(course_lines), per_page)]
-        if page_index < 0 or page_index >= len(pages):
-            await callback.answer("Страница не найдена")
-            return
-        # Build keyboard
-        def build_keyboard(page_index: int) -> InlineKeyboardMarkup:
-            buttons = []
-            if page_index > 0:
-                buttons.append(InlineKeyboardButton(text="‹ Предыдущая", callback_data=f"allschedule_{page_index - 1}"))
-            if page_index < len(pages) - 1:
-                buttons.append(InlineKeyboardButton(text="Следующая ›", callback_data=f"allschedule_{page_index + 1}"))
-            return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else InlineKeyboardMarkup(inline_keyboard=[])
-        markup = build_keyboard(page_index)
-        await callback.message.edit_text(pages[page_index], reply_markup=markup)
-        await callback.answer()
-
-    @router.message(Command("updates"))
-    async def handle_updates_command(message: types.Message) -> None:
-        """Admin command to list schedule updates for a date range.
-
-        Usage: /updates <start> <end>
-        Dates should be in YYYY-MM-DD format.  Use '-' for an open end.
-        Only admins can use this command.
-        """
-        logger.info("/updates invoked by %s: %s", message.from_user.id, message.text)
-        if not is_admin_username(message):
-            await message.reply("Только для администраторов.")
-            return
-        parts = message.text.split()
-        if len(parts) != 3:
-            await message.reply("Использование: /updates <start> <end> (YYYY-MM-DD или '-')")
-            return
-        _, start_str, end_str = parts
-        # Parse dates
-        if start_str == "-":
-            start_dt = datetime.min
-        else:
-            try:
-                start_dt = datetime.strptime(start_str, "%Y-%m-%d")
-            except ValueError:
-                await message.reply("Неверный формат даты начала. Используйте YYYY-MM-DD или '-'.")
-                return
-        if end_str == "-":
-            end_dt = datetime.max
-        else:
-            try:
-                end_dt = datetime.strptime(end_str, "%Y-%m-%d")
-            except ValueError:
-                await message.reply("Неверный формат даты окончания. Используйте YYYY-MM-DD или '-'.")
-                return
-        # Adjust boundaries to include entire days
-        start_dt = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        end_dt = end_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
-        updates = await db.get_all_updates(start_dt, end_dt)
-        if not updates:
-            await message.reply("Нет обновлений за указанный период.")
-            return
-        lines = []
-        for upd in updates:
-            dt_local = upd["update_datetime"].strftime("%d.%m %H:%M")
-            base = f"{upd['update_id']}. {dt_local} — {upd['course_name']}"
-            if upd["is_cancelled"]:
-                desc = upd["details"] or "Занятие отменено"
-                lines.append(f"{base}: отмена ({desc})")
-            else:
-                changes = []
-                if upd.get("new_time"):
-                    changes.append(f"время → {upd['new_time']}")
-                if upd.get("new_room"):
-                    changes.append(f"аудитория → {upd['new_room']}")
-                if upd.get("new_zoom_link"):
-                    changes.append(f"ссылка → {upd['new_zoom_link']}")
-                desc = upd["details"]
-                changes_str = ", ".join(changes)
-                if desc:
-                    if changes_str:
-                        lines.append(f"{base}: {changes_str} ({desc})")
-                    else:
-                        lines.append(f"{base}: {desc}")
+            for cs in chunk:
+                c = cs["course"]
+                events = cs["events"]
+                lines.append(f"{c['name']} (\u2113 {weekday_map[c['default_day']]} {c['default_time']})")
+                if events:
+                    for e in events:
+                        dt_local = e["scheduled_datetime"].strftime("%d.%m %H:%M")
+                        room = e["room"] or "-"
+                        zoom = e["zoom_link"] or "-"
+                        details = f" ({e['details']})" if e.get("details") else ""
+                        lines.append(f"  {dt_local}: ауд. {room}, zoom: {zoom}{details}")
                 else:
-                    lines.append(f"{base}: {changes_str}")
-        # Telegram message limit; split if needed
-        text = "\n".join(lines)
-        # If text is too long, send multiple messages
-        max_len = 4000
-        while text:
-            await message.reply(text[:max_len])
-            text = text[max_len:]
-
-    @router.message(Command("delupdate"))
-    async def handle_delupdate_command(message: types.Message) -> None:
-        """Admin command to delete an update by ID."""
-        logger.info("/delupdate invoked by %s: %s", message.from_user.id, message.text)
-        if not is_admin_username(message):
-            await message.reply("Только для администраторов.")
-            return
-        parts = message.text.split()
-        if len(parts) != 2 or not parts[1].isdigit():
-            await message.reply("Использование: /delupdate <id>")
-            return
-        upd_id = int(parts[1])
-        deleted = await db.delete_update(upd_id)
-        if deleted:
-            await message.reply(f"Апдейт {upd_id} удалён.")
-        else:
-            await message.reply("Апдейт не найден.")
+                    lines.append("  Нет занятий на этой неделе")
+                lines.append("")
+            pages.append("\n".join(lines).rstrip())
+        if page_index < 0:
+            page_index = 0
+        if page_index >= len(pages):
+            page_index = len(pages) - 1
+        def make_keyboard(pi: int) -> InlineKeyboardMarkup:
+            total_pages = len(pages)
+            buttons = []
+            if pi > 0:
+                buttons.append(
+                    InlineKeyboardButton(
+                        text="« Предыдущая",
+                        callback_data=f"allschedule_page_{pi - 1}",
+                    )
+                )
+            if pi < total_pages - 1:
+                buttons.append(
+                    InlineKeyboardButton(
+                        text="Следующая »",
+                        callback_data=f"allschedule_page_{pi + 1}",
+                    )
+                )
+            return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else InlineKeyboardMarkup(inline_keyboard=[])
+        keyboard = make_keyboard(page_index)
+        await bot.edit_message_text(
+            chat_id=callback_query.message.chat.id,
+            message_id=callback_query.message.message_id,
+            text=pages[page_index],
+            reply_markup=keyboard,
+        )
+        await callback_query.answer()
 
     # ------------------------------------------------------------------
     # Admin commands
@@ -651,7 +535,6 @@ async def main() -> None:
         if not is_admin_username(message):
             await message.reply("У вас нет прав для этой команды.")
             return
-        # Prompt for course name with cancel option
         await message.reply(
             "Введите название курса:",
             reply_markup=CANCEL_KBD,
@@ -661,12 +544,15 @@ async def main() -> None:
     @router.message(AddCourseStates.waiting_for_name)
     async def process_course_name(message: types.Message, state: FSMContext) -> None:
         logger.debug("Received course name input from %s: %s", message.from_user.id, message.text)
-        # Allow cancellation
-        if is_cancel_message(message):
-            await message.reply("Добавление курса отменено.", reply_markup=ReplyKeyboardRemove())
+        text = message.text.strip()
+        if text.lower() == "отмена":
             await state.clear()
+            await message.reply(
+                "Создание курса отменено.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
             return
-        await state.update_data(name=message.text.strip())
+        await state.update_data(name=text)
         await message.reply(
             "Введите день недели (например, Monday):",
             reply_markup=CANCEL_KBD,
@@ -676,14 +562,20 @@ async def main() -> None:
     @router.message(AddCourseStates.waiting_for_day)
     async def process_course_day(message: types.Message, state: FSMContext) -> None:
         logger.debug("Received day input from %s: %s", message.from_user.id, message.text)
-        # Allow cancellation
-        if is_cancel_message(message):
-            await message.reply("Добавление курса отменено.", reply_markup=ReplyKeyboardRemove())
+        text = message.text.strip()
+        if text.lower() == "отмена":
             await state.clear()
+            await message.reply(
+                "Создание курса отменено.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
             return
-        day_int = day_str_to_int(message.text.strip())
+        day_int = day_str_to_int(text)
         if day_int is None:
-            await message.reply("Неверный день недели. Попробуйте ещё раз (например, Monday, Tuesday...)", reply_markup=CANCEL_KBD)
+            await message.reply(
+                "Неверный день недели. Попробуйте ещё раз (например, Monday, Tuesday...).",
+                reply_markup=CANCEL_KBD,
+            )
             return
         await state.update_data(day=day_int)
         await message.reply(
@@ -695,19 +587,23 @@ async def main() -> None:
     @router.message(AddCourseStates.waiting_for_time)
     async def process_course_time(message: types.Message, state: FSMContext) -> None:
         logger.debug("Received time input from %s: %s", message.from_user.id, message.text)
-        # Allow cancellation
-        if is_cancel_message(message):
-            await message.reply("Добавление курса отменено.", reply_markup=ReplyKeyboardRemove())
+        text = message.text.strip()
+        if text.lower() == "отмена":
             await state.clear()
+            await message.reply(
+                "Создание курса отменено.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
             return
-        time_str = message.text.strip()
-        # Validate time format
         try:
-            datetime.strptime(time_str, "%H:%M")
+            datetime.strptime(text, "%H:%M")
         except ValueError:
-            await message.reply("Неверный формат времени. Используйте HH:MM.", reply_markup=CANCEL_KBD)
+            await message.reply(
+                "Неверный формат времени. Используйте HH:MM.",
+                reply_markup=CANCEL_KBD,
+            )
             return
-        await state.update_data(time=time_str)
+        await state.update_data(time=text)
         await message.reply(
             "Введите аудиторию (или '-' если только онлайн):",
             reply_markup=CANCEL_KBD,
@@ -717,12 +613,15 @@ async def main() -> None:
     @router.message(AddCourseStates.waiting_for_room)
     async def process_course_room(message: types.Message, state: FSMContext) -> None:
         logger.debug("Received room input from %s: %s", message.from_user.id, message.text)
-        # Allow cancellation
-        if is_cancel_message(message):
-            await message.reply("Добавление курса отменено.", reply_markup=ReplyKeyboardRemove())
+        text = message.text.strip()
+        if text.lower() == "отмена":
             await state.clear()
+            await message.reply(
+                "Создание курса отменено.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
             return
-        room = message.text.strip()
+        room = text
         await state.update_data(room=None if room == '-' else room)
         await message.reply(
             "Введите ссылку на Zoom (или '-' если нет):",
@@ -733,16 +632,18 @@ async def main() -> None:
     @router.message(AddCourseStates.waiting_for_zoom)
     async def process_course_zoom(message: types.Message, state: FSMContext) -> None:
         logger.debug("Received zoom input from %s: %s", message.from_user.id, message.text)
-        # Allow cancellation
-        if is_cancel_message(message):
-            await message.reply("Добавление курса отменено.", reply_markup=ReplyKeyboardRemove())
+        text = message.text.strip()
+        if text.lower() == "отмена":
             await state.clear()
+            await message.reply(
+                "Создание курса отменено.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
             return
-        zoom = message.text.strip()
+        zoom = text
         await state.update_data(zoom=None if zoom == '-' else zoom)
         data = await state.get_data()
         logger.info("Creating course with data from %s: %s", message.from_user.id, data)
-        # Create course
         try:
             course_id = await db.add_course(
                 name=data["name"],
@@ -752,7 +653,10 @@ async def main() -> None:
                 default_zoom_link=data["zoom"],
             )
         except Exception as exc:
-            await message.reply(f"Ошибка при добавлении курса: {exc}", reply_markup=ReplyKeyboardRemove())
+            await message.reply(
+                f"Ошибка при добавлении курса: {exc}",
+                reply_markup=ReplyKeyboardRemove(),
+            )
         else:
             await message.reply(
                 f"Курс '{data['name']}' успешно добавлен (ID {course_id}).",
@@ -904,17 +808,159 @@ async def main() -> None:
             logger.info("Update %s processed; notifications sent to %s subscribers", update_id, len(subs))
         await state.clear()
 
-    # Start polling within try/finally to ensure resources are cleaned up on shutdown
+    # ------------------------------------------------------------------
+    # Admin command: list schedule updates for a date range
+    # ------------------------------------------------------------------
+    @router.message(Command("updates"))
+    async def handle_updates(message: types.Message) -> None:
+        """List all schedule updates within a date range.
+
+        Usage: /updates <start> <end>
+        Dates must be in YYYY-MM-DD format.  Use '-' for no limit.
+        Only administrators may use this command.
+        """
+        logger.info("/updates invoked by user %s: %s", message.from_user.id, message.text)
+        if not is_admin_username(message):
+            await message.reply("Только для администраторов.")
+            return
+        parts = message.text.split()
+        # parts[0] is command; expect two additional parts
+        if len(parts) != 3:
+            await message.reply(
+                "Использование: /updates <start> <end>\n"
+                "Дата в формате YYYY-MM-DD или '-' для без ограничения."
+            )
+            return
+        start_str, end_str = parts[1], parts[2]
+        # Parse start date
+        if start_str == "-":
+            start_date = datetime(1970, 1, 1)
+        else:
+            try:
+                start_date = datetime.strptime(start_str, "%Y-%m-%d")
+            except ValueError:
+                await message.reply("Неверный формат начальной даты. Используйте YYYY-MM-DD или '-'.")
+                return
+        # Parse end date
+        if end_str == "-":
+            end_date = datetime(3000, 1, 1)
+        else:
+            try:
+                end_date = datetime.strptime(end_str, "%Y-%m-%d")
+            except ValueError:
+                await message.reply("Неверный формат конечной даты. Используйте YYYY-MM-DD или '-'.")
+                return
+        # Ensure inclusive range covers full days
+        start_dt = start_date.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_dt = end_date.replace(hour=23, minute=59, second=59, microsecond=999999)
+        try:
+            updates = await db.get_all_updates(start_dt, end_dt)
+        except Exception as exc:
+            await message.reply(f"Ошибка при получении обновлений: {exc}")
+            return
+        if not updates:
+            await message.reply("Обновления не найдены в указанном диапазоне.")
+            return
+        # Compose lines for each update
+        lines: List[str] = []
+        for upd in updates:
+            dt_local = upd["update_datetime"].strftime("%Y-%m-%d %H:%M")
+            # Determine description
+            if upd["is_cancelled"]:
+                desc = "Занятие отменено"
+            else:
+                desc_parts: List[str] = []
+                if upd["new_time"]:
+                    desc_parts.append(f"время→{upd['new_time']}")
+                if upd["new_room"]:
+                    desc_parts.append(f"аудитория→{upd['new_room']}")
+                if upd["new_zoom_link"]:
+                    desc_parts.append(f"zoom→{upd['new_zoom_link']}")
+                desc = ", ".join(desc_parts) if desc_parts else "Без изменений"
+            if upd["details"]:
+                if desc:
+                    desc += f"; {upd['details']}"
+                else:
+                    desc = upd["details"]
+            lines.append(f"#{upd['update_id']} {dt_local} {upd['course_name']}: {desc}")
+        # Split lines into chunks to avoid exceeding Telegram's message length limit
+        MAX_LINES_PER_MSG = 50
+        for i in range(0, len(lines), MAX_LINES_PER_MSG):
+            chunk = lines[i : i + MAX_LINES_PER_MSG]
+            await message.reply("\n".join(chunk))
+
+    # ------------------------------------------------------------------
+    # Admin command: delete a schedule update by ID
+    # ------------------------------------------------------------------
+    @router.message(Command("delupdate"))
+    async def handle_delupdate(message: types.Message) -> None:
+        """Delete a schedule update by its ID.
+
+        Usage: /delupdate <id>
+        Only administrators may use this command.
+        """
+        logger.info("/delupdate invoked by user %s: %s", message.from_user.id, message.text)
+        if not is_admin_username(message):
+            await message.reply("Только для администраторов.")
+            return
+        parts = message.text.split(maxsplit=1)
+        if len(parts) != 2:
+            await message.reply("Использование: /delupdate <id>")
+            return
+        update_id_str = parts[1].strip()
+        if not update_id_str.isdigit():
+            await message.reply("ID должен быть числом.")
+            return
+        update_id = int(update_id_str)
+        try:
+            deleted = await db.delete_update(update_id)
+        except Exception as exc:
+            await message.reply(f"Ошибка при удалении обновления: {exc}")
+            return
+        if deleted:
+            await message.reply(f"Обновление #{update_id} удалено.")
+        else:
+            await message.reply(f"Обновление с ID {update_id} не найдено.")
+
+    @router.message(Command("delcourse"))
+    async def handle_delupdate(message: types.Message) -> None:
+        """Delete a course by its ID.
+
+        Usage: /delcourse <id>
+        Only administrators may use this command.
+        """
+        logger.info("/delcourse invoked by user %s: %s", message.from_user.id, message.text)
+        if not is_admin_username(message):
+            await message.reply("Только для администраторов.")
+            return
+        parts = message.text.split(maxsplit=1)
+        if len(parts) != 2:
+            await message.reply("Использование: /delcourse <id>")
+            return
+        update_id_str = parts[1].strip()
+        if not update_id_str.isdigit():
+            await message.reply("ID должен быть числом.")
+            return
+        update_id = int(update_id_str)
+        try:
+            deleted = await db.delete_course(update_id)
+        except Exception as exc:
+            await message.reply(f"Ошибка при удалении курса: {exc}")
+            return
+        if deleted:
+            await message.reply(f"Курс #{update_id} удален.")
+        else:
+            await message.reply(f"Курс с ID {update_id} не найдено.")
+    # Start polling
     try:
         await dp.start_polling(bot)
     finally:
-        logger.info("Shutting down bot and closing resources")
         try:
-            await db.close()
+            await bot.session.close()
         except Exception:
             pass
         try:
-            await bot.session.close()
+            await db.close()
         except Exception:
             pass
 
